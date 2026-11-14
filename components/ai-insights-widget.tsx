@@ -27,7 +27,6 @@ import {
 
 import api from "@/lib/api";
 import type {
-  Budget,
   ExpenseOverview,
   IncomeOverview,
   UpcomingRecurringExpense,
@@ -52,7 +51,16 @@ type AiInsight = {
   recommendation?: string | null;
   category?: string | null;
   confidence: "LOW" | "MEDIUM" | "HIGH";
+  supportingMetrics?: Record<string, unknown>;
   generatedAt: string;
+};
+
+type LlmForecast = {
+  projectedAmount: number;
+  lowerBound: number;
+  upperBound: number;
+  predictedDate?: string | null;
+  rationale: string;
 };
 
 type AiInsightsResponse = {
@@ -175,7 +183,7 @@ export default function AiInsightsWidget({
           <div className="flex items-center gap-2">
             {requestFailed && (
               <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-1 text-[10px] text-muted-foreground">
-                <AlertTriangle className="h-3 w-3" /> Using ledger analysis
+                <AlertTriangle className="h-3 w-3" /> AI temporarily unavailable
               </span>
             )}
             {data?.refresh.stale && (data.insights?.length ?? 0) > 0 && (
@@ -195,23 +203,23 @@ export default function AiInsightsWidget({
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               <MetricCard
                 label="Projected spend"
-                value={money(model.projectedExpense)}
-                detail={`${model.daysRemaining} days left`}
+                value={model.projectedExpense === null ? "AI forecast pending" : money(model.projectedExpense)}
+                detail={model.expenseRange ? `${money(model.expenseRange[0])}–${money(model.expenseRange[1])} likely range` : `${model.daysRemaining} days left`}
                 trend={model.expenseDelta}
                 tone="violet"
               />
               <MetricCard
                 label="Projected income"
-                value={model.hasIncome ? money(model.projectedIncome) : "No income yet"}
-                detail={model.hasIncome ? "Pace + last month" : "Add income to forecast"}
+                value={model.projectedIncome === null ? "AI forecast pending" : money(model.projectedIncome)}
+                detail={model.incomeRange ? `${money(model.incomeRange[0])}–${money(model.incomeRange[1])} likely range` : "Uses six months of income history"}
                 trend={model.hasIncome ? model.incomeDelta : null}
                 tone="emerald"
               />
               <MetricCard
                 label="Projected balance"
-                value={model.hasIncome ? money(model.projectedBalance) : "—"}
-                detail={model.projectedBalance >= 0 ? "Income after spending" : "Potential shortfall"}
-                tone={model.projectedBalance >= 0 ? "sky" : "rose"}
+                value={model.projectedBalance === null ? "—" : money(model.projectedBalance)}
+                detail={model.projectedBalance === null ? "Waiting for both AI forecasts" : model.projectedBalance >= 0 ? "Income after spending" : "Potential shortfall"}
+                tone={model.projectedBalance === null || model.projectedBalance >= 0 ? "sky" : "rose"}
               />
               <MetricCard
                 label="Budget risk"
@@ -271,8 +279,7 @@ export default function AiInsightsWidget({
                   </ResponsiveContainer>
                 </div>
                 <p className="mt-1 text-center text-[11px] text-muted-foreground">
-                  Forecast is <span className="font-semibold text-foreground">{money(Math.abs(model.projectedExpense - model.lastMonthExpense))}</span>{" "}
-                  {model.projectedExpense >= model.lastMonthExpense ? "above" : "below"} last month.
+                  {model.projectedExpense === null ? "Waiting for the next AI-generated forecast." : <>Forecast is <span className="font-semibold text-foreground">{money(Math.abs(model.projectedExpense - model.lastMonthExpense))}</span>{" "}{model.projectedExpense >= model.lastMonthExpense ? "above" : "below"} last month.</>}
                 </p>
               </section>
             </div>
@@ -426,13 +433,13 @@ function buildInsightModel({ overview, incomeOverview, previousOverview, insight
   const daysRemaining = Math.max(daysInMonth - currentDay, 0);
   const currentExpense = overview?.thisMonthTotalExpense ?? 0;
   const lastMonthExpense = overview?.lastMonthTotalExpense ?? previousOverview?.thisMonthTotalExpense ?? 0;
-  const projectedExpense = Math.max(currentExpense, currentDay > 0 ? (currentExpense / currentDay) * daysInMonth : currentExpense);
-
   const currentIncome = incomeOverview?.thisMonthTotalIncome ?? 0;
   const lastMonthIncome = incomeOverview?.lastMonthTotalIncome ?? 0;
-  const paceIncome = currentDay > 0 ? (currentIncome / currentDay) * daysInMonth : currentIncome;
-  const projectedIncome = Math.max(currentIncome, lastMonthIncome > 0 ? paceIncome * 0.55 + lastMonthIncome * 0.45 : paceIncome);
-  const hasIncome = currentIncome > 0 || lastMonthIncome > 0;
+  const expenseForecast = findLlmForecast(insights, "SPENDING_PROJECTION");
+  const incomeForecast = findLlmForecast(insights, "INCOME_PROJECTION");
+  const projectedExpense = expenseForecast?.projectedAmount ?? null;
+  const projectedIncome = incomeForecast?.projectedAmount ?? null;
+  const hasIncome = projectedIncome !== null || currentIncome > 0 || lastMonthIncome > 0;
 
   const projectionData = buildProjectionData(
     overview?.overTheDaysThisMonth ?? {},
@@ -442,18 +449,21 @@ function buildInsightModel({ overview, incomeOverview, previousOverview, insight
     projectedExpense,
   );
 
-  const budgets = overview ? Object.values(overview.budgetServiceMap ?? {}) : [];
-  const budgetForecasts = budgets
-    .map((budget) => forecastBudget(budget, now))
+  const budgetForecasts = insights
+    .filter((insight) => insight.type === "BUDGET_FORECAST")
+    .map(toBudgetForecast)
+    .filter((forecast): forecast is NonNullable<typeof forecast> => forecast !== null)
     .sort((a, b) => Number(b.atRisk) - Number(a.atRisk) || b.projectedPercent - a.projectedPercent);
 
   const recurringExpenses = overview?.upcomingRecurringExpenses ?? [];
   const monthlyRecurring = recurringExpenses.reduce((sum, expense) => sum + monthlyRecurringAmount(expense), 0);
   const largestRecurring = [...recurringExpenses].sort((a, b) => monthlyRecurringAmount(b) - monthlyRecurringAmount(a))[0];
-  const recurringShare = projectedExpense > 0 ? (monthlyRecurring / projectedExpense) * 100 : 0;
 
   const anomalyInsight = insights.find((insight) => /ANOMAL|OUTLIER|UNUSUAL|NEW_EXPENSE/i.test(insight.type));
-  const recommendationInsight = insights.find((insight) => insight.recommendation?.trim());
+  const recommendationInsight =
+    insights.find((insight) => insight.type === "SAVINGS_OPPORTUNITY" && insight.recommendation?.trim()) ??
+    insights.find((insight) => !/PROJECTION|FORECAST/.test(insight.type) && insight.recommendation?.trim());
+  const recurringInsight = insights.find((insight) => insight.type === "RECURRING_SPENDING");
   const newTopExpense = findNewTopExpense(overview, previousOverview);
   const outlier = anomalyInsight
     ? { title: anomalyInsight.title, metric: anomalyInsight.category ?? "", description: anomalyInsight.description }
@@ -467,25 +477,38 @@ function buildInsightModel({ overview, incomeOverview, previousOverview, insight
       ? { title: `Review ${largestRecurring.description}`, metric: `${Math.round((monthlyRecurringAmount(largestRecurring) / Math.max(monthlyRecurring, 1)) * 100)}%`, description: "It is the largest part of your recurring monthly commitments; reducing or skipping it has the clearest repeat impact." }
       : { title: "Focus on the largest named purchase", metric: "", description: "Add more transactions to receive expense-specific reduction ideas instead of generic percentage advice." };
 
-  const recurring = largestRecurring
-    ? { title: largestRecurring.description, metric: `${Math.round(recurringShare)}%`, description: `${formatCompactMoney(monthlyRecurring, largestRecurring.currency)} estimated monthly recurring cost. The percentage is its share of projected spending.` }
+  const recurring = recurringInsight
+    ? { title: recurringInsight.title, metric: recurringInsight.category ?? "", description: recurringInsight.description }
+    : largestRecurring
+    ? { title: largestRecurring.description, metric: formatCompactMoney(monthlyRecurring, largestRecurring.currency), description: "Estimated monthly recurring cost based on the saved recurrence schedule." }
     : { title: "No recurring costs detected", metric: "0%", description: "Mark repeating bills as recurring to see their monthly share and cancellation opportunities." };
 
   return {
     projectedExpense,
     projectedIncome,
-    projectedBalance: projectedIncome - projectedExpense,
+    projectedBalance:
+      projectedExpense !== null && projectedIncome !== null
+        ? projectedIncome - projectedExpense
+        : null,
+    expenseRange: expenseForecast
+      ? [expenseForecast.lowerBound, expenseForecast.upperBound] as [number, number]
+      : null,
+    incomeRange: incomeForecast
+      ? [incomeForecast.lowerBound, incomeForecast.upperBound] as [number, number]
+      : null,
     lastMonthExpense,
     hasIncome,
     daysRemaining,
-    expenseDelta: percentChange(projectedExpense, lastMonthExpense),
-    incomeDelta: percentChange(projectedIncome, lastMonthIncome),
+    expenseDelta: projectedExpense === null ? null : percentChange(projectedExpense, lastMonthExpense),
+    incomeDelta: projectedIncome === null ? null : percentChange(projectedIncome, lastMonthIncome),
     budgetsAtRisk: budgetForecasts.filter((budget) => budget.atRisk).length,
     budgetForecasts,
     projectionData,
     comparisonBars: [
       { label: "So far", value: currentExpense, color: "#8b5cf6" },
-      { label: "Forecast", value: projectedExpense, color: "#c4b5fd" },
+      ...(projectedExpense === null
+        ? []
+        : [{ label: "AI forecast", value: projectedExpense, color: "#c4b5fd" }]),
       { label: "Last month", value: lastMonthExpense, color: "#94a3b8" },
     ],
     outlier,
@@ -494,7 +517,62 @@ function buildInsightModel({ overview, incomeOverview, previousOverview, insight
   };
 }
 
-function buildProjectionData(current: Record<string, number>, previous: Record<string, number>, currentDay: number, daysInMonth: number, projectedTotal: number): ProjectionPoint[] {
+function findLlmForecast(insights: AiInsight[], type: string): LlmForecast | null {
+  const insight = insights.find((item) => item.type === type);
+  return readForecast(insight?.supportingMetrics?.llmForecast);
+}
+
+function readForecast(value: unknown): LlmForecast | null {
+  if (!value || typeof value !== "object") return null;
+  const candidate = value as Partial<LlmForecast>;
+  const projectedAmount = Number(candidate.projectedAmount);
+  const lowerBound = Number(candidate.lowerBound);
+  const upperBound = Number(candidate.upperBound);
+  if (
+    !Number.isFinite(projectedAmount) ||
+    !Number.isFinite(lowerBound) ||
+    !Number.isFinite(upperBound)
+  ) {
+    return null;
+  }
+  return {
+    projectedAmount,
+    lowerBound,
+    upperBound,
+    predictedDate:
+      typeof candidate.predictedDate === "string" ? candidate.predictedDate : null,
+    rationale: typeof candidate.rationale === "string" ? candidate.rationale : "",
+  };
+}
+
+function toBudgetForecast(insight: AiInsight) {
+  const forecast = readForecast(insight.supportingMetrics?.llmForecast);
+  const contextEntry = Object.entries(insight.supportingMetrics ?? {}).find(
+    ([key]) => key.startsWith("budget-forecast-"),
+  );
+  const context =
+    contextEntry?.[1] && typeof contextEntry[1] === "object"
+      ? (contextEntry[1] as Record<string, unknown>)
+      : null;
+  if (!forecast || !context) return null;
+  const limit = Number(context.budgetAmount);
+  if (!Number.isFinite(limit) || limit <= 0) return null;
+  const projectedPercent = Math.round((forecast.projectedAmount / limit) * 100);
+  const atRisk =
+    Boolean(forecast.predictedDate) || forecast.projectedAmount >= limit;
+  return {
+    id: insight.id,
+    category: insight.category ?? String(context.category ?? "Budget"),
+    projectedAmount: forecast.projectedAmount,
+    projectedPercent,
+    atRisk,
+    status: forecast.predictedDate
+      ? `Crosses ${new Date(`${forecast.predictedDate}T00:00:00`).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`
+      : "On track",
+  };
+}
+
+function buildProjectionData(current: Record<string, number>, previous: Record<string, number>, currentDay: number, daysInMonth: number, projectedTotal: number | null): ProjectionPoint[] {
   const currentByDay = normalizeDailyValues(current);
   const previousByDay = normalizeDailyValues(previous);
   const previousLastDay = Math.max(0, ...Object.keys(previousByDay).map(Number));
@@ -508,7 +586,14 @@ function buildProjectionData(current: Record<string, number>, previous: Record<s
       day,
       current: day <= currentDay ? currentCumulative : null,
       previous: day <= previousLastDay ? previousCumulative : null,
-      projected: day === currentDay ? currentCumulative : day === daysInMonth ? projectedTotal : null,
+      projected:
+        projectedTotal === null
+          ? null
+          : day === currentDay
+            ? currentCumulative
+            : day === daysInMonth
+              ? projectedTotal
+              : null,
     };
   });
 }
@@ -523,26 +608,6 @@ function normalizeDailyValues(values: Record<string, number>) {
     if (Number.isInteger(day) && day >= 1 && day <= 31) result[day] = (result[day] ?? 0) + Number(value || 0);
     return result;
   }, {});
-}
-
-function forecastBudget(budget: Budget, now: Date) {
-  const start = new Date(budget.startDate);
-  const end = new Date(budget.endDate);
-  const elapsed = Math.max(1, Math.floor((Math.min(now.getTime(), end.getTime()) - start.getTime()) / 86_400_000) + 1);
-  const duration = Math.max(elapsed, Math.floor((end.getTime() - start.getTime()) / 86_400_000) + 1);
-  const dailyPace = budget.amountSpent / elapsed;
-  const projectedAmount = Math.max(budget.amountSpent, dailyPace * duration);
-  const projectedPercent = budget.amountLimit > 0 ? Math.round((projectedAmount / budget.amountLimit) * 100) : 0;
-  const alreadyCrossed = budget.amountSpent >= budget.amountLimit;
-  const crossingDay = dailyPace > 0 ? Math.ceil(budget.amountLimit / dailyPace) - 1 : Number.POSITIVE_INFINITY;
-  const crossingDate = new Date(start.getTime() + crossingDay * 86_400_000);
-  const willCross = alreadyCrossed || crossingDate <= end;
-  const status = alreadyCrossed
-    ? "Limit crossed"
-    : willCross
-      ? `Crosses ${crossingDate.toLocaleDateString(undefined, { month: "short", day: "numeric" })}`
-      : "On track";
-  return { id: budget.id, category: budget.category.name, projectedAmount, projectedPercent, atRisk: willCross, status };
 }
 
 function monthlyRecurringAmount(expense: UpcomingRecurringExpense) {
