@@ -33,6 +33,7 @@ export default function AuthHandler() {
               provider: session.provider || "google",
               providerUserId: session.providerAccountId || session.user?.email || "",
               providerEmail: session.user?.email || "",
+              token: (session.provider || "google") === "google" ? session.idToken : session.accessToken,
             }
           )
           .then(() => {
