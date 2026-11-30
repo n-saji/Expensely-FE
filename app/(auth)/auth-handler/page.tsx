@@ -16,6 +16,22 @@ export default function AuthHandler() {
   useEffect(() => {
     if (status === "authenticated" && session) {
       const isLinkingMode = searchParams.get("action") === "link";
+      const mobileState = searchParams.get("mobileState");
+
+      if (mobileState) {
+        const provider = session.provider || "";
+        const token = provider === "google" ? session.idToken : session.accessToken;
+        if (!token || !["google", "github", "discord"].includes(provider)) {
+          setError("Provider sign-in did not return a usable identity.");
+          return;
+        }
+        api.post("/mobile/auth/oauth/prepare", { provider, token, state: mobileState })
+          .then(({ data }) => {
+            window.location.assign(`expensely://oauth/callback?code=${encodeURIComponent(data.code)}&state=${encodeURIComponent(mobileState)}`);
+          })
+          .catch(() => setError("Could not complete mobile sign-in. Please try again."));
+        return;
+      }
 
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
