@@ -29,6 +29,10 @@ const nextConfig: NextConfig = {
   async rewrites() {
     return [
       {
+        source: "/api/mobile/auth/:path*",
+        destination: process.env.NEXT_PUBLIC_API_URL + "/mobile/auth/:path*",
+      },
+      {
         source: "/api/users/:path*",
         destination: process.env.NEXT_PUBLIC_API_URL + "/users/:path*",
       },
