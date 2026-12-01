@@ -46,8 +46,10 @@ const handler = NextAuth({
       return token;
     },
     async redirect({ url, baseUrl }) {
-      if (url.includes("/settings") || url.includes("tab=security")) return url;
-      if (url.startsWith(baseUrl)) return url;
+      // NextAuth may pass a relative callback URL. Preserve its query string,
+      // which carries the state needed to return a mobile OAuth login to the app.
+      const callback = new URL(url, baseUrl);
+      if (callback.origin === new URL(baseUrl).origin) return callback.toString();
       return `${baseUrl}/auth-handler`;
     },
     async session({ session, token }) {
