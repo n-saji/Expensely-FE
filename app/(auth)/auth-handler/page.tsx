@@ -27,7 +27,10 @@ export default function AuthHandler() {
         }
         api.post("/mobile/auth/oauth/prepare", { provider, token, state: mobileState })
           .then(({ data }) => {
-            window.location.assign(`expensely://oauth/callback?code=${encodeURIComponent(data.code)}&state=${encodeURIComponent(mobileState)}`);
+            const returnUrl = new URL("/mobile-auth-return", window.location.origin);
+            returnUrl.searchParams.set("code", data.code);
+            returnUrl.searchParams.set("state", mobileState);
+            window.location.replace(returnUrl.toString());
           })
           .catch(() => setError("Could not complete mobile sign-in. Please try again."));
         return;
